@@ -45,6 +45,8 @@ internal sealed class VentanaDiagnostico : Form
     private readonly Label _estado = new();
     private readonly System.Windows.Forms.Timer _refresco = new() { Interval = 250 };
     private readonly System.Windows.Forms.Timer _fin = new();
+    private readonly System.Windows.Forms.Timer _rapido = new() { Interval = 15 };
+    private bool _pasoDirectoAnotado;
 
     private Modo _modo = Modo.Reposo;
     private Sesion? _sesion;
@@ -141,6 +143,7 @@ internal sealed class VentanaDiagnostico : Form
 
         _refresco.Tick += (_, _) => RefrescarLista();
         _fin.Tick += (_, _) => Terminar("tiempo cumplido");
+        _rapido.Tick += (_, _) => RecuperarTeclasPerdidas();
     }
 
     protected override void OnHandleCreated(EventArgs e)
@@ -285,6 +288,8 @@ internal sealed class VentanaDiagnostico : Form
 
         if (_modo == Modo.Sesion && _sesion is not null)
         {
+            // false: esa tecla ya llegó al sistema por paso directo o recuperación.
+            if (fisico && !_bloqueo.RawTecla(tecla.MakeCode, !abajo)) { AnotarPasoDirecto(); return; }
             if (fisico) _sesion.Tecla(tecla, d.EsU2);
             else _sesion.SinDispositivo++;
         }
@@ -445,7 +450,8 @@ internal sealed class VentanaDiagnostico : Form
         _config.PantallaU2 = _pantallaU2.SelectedIndex >= 1 ? pantalla2?.DeviceName : "";
         _config.Guardar();
 
-        if (!Bloquear(seg)) return;
+        if (!Bloquear(seg, recuperarTeclas: true)) return;
+        _rapido.Start();
         _cursor.Show();
         _sesion = new Sesion(modo, _cursor, _config.Sensibilidad, pantalla1?.Bounds, pantalla2?.Bounds, Anotar);
         _modo = Modo.Sesion;
@@ -485,21 +491,46 @@ internal sealed class VentanaDiagnostico : Form
             "Prueba de bloqueo", MessageBoxButtons.OKCancel, MessageBoxIcon.Warning);
         if (respuesta != DialogResult.OK) return;
 
-        if (!Bloquear(seg)) return;
+        if (!Bloquear(seg, recuperarTeclas: false)) return;
         _modo = Modo.PruebaBloqueo;
         _botonSesion.Enabled = false;
         ActivarControles(false);
         Anotar($"=== Bloqueo iniciado ({seg} s) ===");
     }
 
-    private bool Bloquear(int seg)
+    /// <summary>
+    /// Teclas que el hook bloqueó pero Raw Input no entregó (menú Inicio, barra de tareas o un
+    /// programa elevado activo): se devuelven al sistema para que ningún teclado quede muerto.
+    /// </summary>
+    private void RecuperarTeclasPerdidas()
+    {
+        var perdidas = _bloqueo.Revisar();
+        if (perdidas is not null)
+            foreach (var t in perdidas)
+                Sesion.InyectarTecla(t.Vk, t.Scan, t.Extendida, t.Arriba);
+        AnotarPasoDirecto();
+    }
+
+    private void AnotarPasoDirecto()
+    {
+        if (_bloqueo.PasoDirecto == _pasoDirectoAnotado) return;
+        _pasoDirectoAnotado = _bloqueo.PasoDirecto;
+        var clase = new char[128];
+        int n = Native.GetClassNameW(Native.GetForegroundWindow(), clase, clase.Length);
+        Anotar(_pasoDirectoAnotado
+            ? $"Teclado en paso directo: Windows no entrega las teclas con la ventana '{new string(clase, 0, Math.Max(n, 0))}' activa."
+            : "Teclado separado por usuario otra vez.");
+    }
+
+    private bool Bloquear(int seg, bool recuperarTeclas)
     {
         _emparejando = Emparejar.Nada;
         _rawMouseEnBloqueo = _rawTeclasEnBloqueo = 0;
         foreach (var d in _dispositivos.Values) d.EventosEnBloqueo = 0;
         try
         {
-            _bloqueo.Iniciar(seg);
+            _bloqueo.Iniciar(seg, recuperarTeclas);
+            _pasoDirectoAnotado = false;
         }
         catch (Exception ex)
         {
@@ -515,6 +546,7 @@ internal sealed class VentanaDiagnostico : Form
     private void Terminar(string motivo)
     {
         _fin.Stop();
+        _rapido.Stop();
         if (_modo == Modo.Reposo) return;
         var modo = _modo;
         _modo = Modo.Reposo;
@@ -543,6 +575,8 @@ internal sealed class VentanaDiagnostico : Form
                    $"Cambios de foco: {s.CambiosFoco}, fallidos: {s.FallosFoco}.");
             foreach (var d in _dispositivos.Values.Where(d => d.Tipo == "teclado" && d.EventosEnBloqueo > 0))
                 Anotar($"    {d.Etiqueta} es del {(d.EsU2 ? "usuario 2" : "usuario 1")}: {d.Nombre}");
+            Anotar($"Teclado: {_bloqueo.TeclasRecuperadas} teclas recuperadas, {_bloqueo.TeclasEnPasoDirecto} en paso directo, " +
+                   $"{_bloqueo.VecesPasoDirecto} entradas en paso directo.");
             Anotar($"Envíos de entrada rechazados por Windows: {Sesion.EnviosRechazados}.");
             Anotar($"Eventos sin dispositivo ignorados: {s.SinDispositivo}. Pasaron el hook como inyectados: " +
                    $"{_bloqueo.MouseInyectados} de mouse, {_bloqueo.TeclasInyectadas} de teclado.");

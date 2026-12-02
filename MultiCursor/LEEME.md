@@ -1,4 +1,4 @@
-# MultiCursor (v0.5, modo Mixto y reparto de pantallas)
+# MultiCursor (v0.6, modo Mixto y reparto de pantallas)
 
 Dos personas, dos mouse y dos teclados sobre el mismo Windows, una pantalla para cada una.
 

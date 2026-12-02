@@ -4,12 +4,25 @@ namespace MultiCursor;
 
 /// <summary>
 /// Hooks de bajo nivel que descartan la entrada física (no inyectada) de mouse y teclado.
-/// Los callbacks solo cuentan y devuelven: Windows quita el hook sin avisar si tardan.
+/// Los callbacks solo cuentan, anotan y devuelven: Windows quita el hook sin avisar si tardan.
 /// Incluye un vigilante en otro hilo que mata el proceso si el bloqueo dura más de lo previsto,
 /// aunque el hilo de la interfaz se quede colgado. Al morir el proceso, Windows quita los hooks.
+///
+/// Teclado a prueba de pérdidas: con ciertas ventanas activas (menú Inicio, barra de tareas,
+/// programas elevados) Windows deja de entregar el teclado por Raw Input, aunque el hook sigue
+/// viendo las teclas. Por eso cada tecla bloqueada queda apuntada hasta que Raw Input la confirma.
+/// Si no la confirma a tiempo, se reinyecta tal cual y se entra en "paso directo": las teclas
+/// dejan de bloquearse hasta que Raw Input vuelva a dar señales de vida.
 /// </summary>
 internal sealed class BloqueoEntrada : IDisposable
 {
+    public readonly record struct TeclaHook(uint Vk, uint Scan, bool Extendida, bool Arriba, long Momento);
+
+    private const uint LLKHF_EXTENDED = 0x01;
+    private const uint LLKHF_UP = 0x80;
+    private const int EsperaRawMs = 60;
+    private const int CaducidadMs = 1000;
+
     // Los delegados se guardan en campos para que el recolector de basura no los libere.
     private readonly Native.HookProc _procMouse;
     private readonly Native.HookProc _procTeclado;
@@ -17,10 +30,28 @@ internal sealed class BloqueoEntrada : IDisposable
     private IntPtr _hookTeclado;
     private ManualResetEvent? _cancelarVigilante;
 
+    // Todo esto se toca solo desde el hilo de la interfaz (hooks, Raw Input y temporizador).
+    private readonly List<TeclaHook> _esperandoRaw = new();   // bloqueadas, sin confirmar por Raw Input
+    private readonly List<TeclaHook> _rawAdelantado = new();  // Raw Input llegó antes que el hook
+    private readonly List<TeclaHook> _pasadas = new();        // dejadas pasar en paso directo
+    private readonly List<TeclaHook> _recuperadas = new();    // reinyectadas por no confirmarse
+    // Teclas cuyo "abajo" llegó al sistema sin pasar por la sesión: su "arriba" debe ir igual,
+    // o quedarían pulsadas para siempre.
+    private readonly HashSet<uint> _abajoDirectas = new();
+
     public int MouseBloqueados;
     public int TeclasBloqueadas;
     public int MouseInyectados;
     public int TeclasInyectadas;
+    public int TeclasRecuperadas;
+    public int TeclasEnPasoDirecto;
+    public int VecesPasoDirecto;
+
+    /// <summary>Si es true, las teclas bloqueadas que Raw Input no confirme se recuperan.</summary>
+    public bool RecuperarTeclas;
+
+    /// <summary>Raw Input no está entregando el teclado: las teclas pasan sin bloquear.</summary>
+    public bool PasoDirecto { get; private set; }
 
     public bool Activo => _hookMouse != IntPtr.Zero || _hookTeclado != IntPtr.Zero;
 
@@ -31,10 +62,14 @@ internal sealed class BloqueoEntrada : IDisposable
     }
 
     /// <summary>Instala los hooks. Debe llamarse desde un hilo con bucle de mensajes.</summary>
-    public void Iniciar(int segundosLimite)
+    public void Iniciar(int segundosLimite, bool recuperarTeclas)
     {
         if (Activo) return;
         MouseBloqueados = TeclasBloqueadas = MouseInyectados = TeclasInyectadas = 0;
+        TeclasRecuperadas = TeclasEnPasoDirecto = VecesPasoDirecto = 0;
+        RecuperarTeclas = recuperarTeclas;
+        PasoDirecto = false;
+        _esperandoRaw.Clear(); _rawAdelantado.Clear(); _pasadas.Clear(); _recuperadas.Clear(); _abajoDirectas.Clear();
 
         // Primero el vigilante: si algo falla después, el proceso termina solo.
         var cancelar = new ManualResetEvent(false);
@@ -91,12 +126,98 @@ internal sealed class BloqueoEntrada : IDisposable
             uint flags = (uint)Marshal.ReadInt32(lParam, 8); // KBDLLHOOKSTRUCT.flags
             if ((flags & Native.LLKHF_INJECTED) == 0)
             {
+                if (!RecuperarTeclas)
+                {
+                    TeclasBloqueadas++;
+                    return (IntPtr)1;
+                }
+
+                var tecla = new TeclaHook(
+                    (uint)Marshal.ReadInt32(lParam, 0), (uint)Marshal.ReadInt32(lParam, 4),
+                    (flags & LLKHF_EXTENDED) != 0, (flags & LLKHF_UP) != 0, Environment.TickCount64);
+
+                // Raw Input ya la procesó: solo queda descartar la física.
+                if (Quitar(_rawAdelantado, tecla.Scan, tecla.Arriba))
+                {
+                    TeclasBloqueadas++;
+                    return (IntPtr)1;
+                }
+                if (PasoDirecto || (tecla.Arriba && _abajoDirectas.Contains(tecla.Scan)))
+                {
+                    if (tecla.Arriba) _abajoDirectas.Remove(tecla.Scan); else _abajoDirectas.Add(tecla.Scan);
+                    TeclasEnPasoDirecto++;
+                    _pasadas.Add(tecla);
+                    return Native.CallNextHookEx(IntPtr.Zero, nCode, wParam, lParam);
+                }
                 TeclasBloqueadas++;
+                _esperandoRaw.Add(tecla);
                 return (IntPtr)1;
             }
             TeclasInyectadas++;
         }
         return Native.CallNextHookEx(IntPtr.Zero, nCode, wParam, lParam);
+    }
+
+    /// <summary>
+    /// Avisar de una tecla física vista por Raw Input. Devuelve false si esa tecla ya llegó al
+    /// sistema por otro camino (paso directo o recuperación) y no hay que volver a entregarla.
+    /// </summary>
+    public bool RawTecla(uint scan, bool arriba)
+    {
+        if (!RecuperarTeclas) return true;
+        if (Quitar(_pasadas, scan, arriba) || Quitar(_recuperadas, scan, arriba))
+        {
+            PasoDirecto = false; // Raw Input vuelve a entregar el teclado
+            return false;
+        }
+        if (!Quitar(_esperandoRaw, scan, arriba))
+            _rawAdelantado.Add(new TeclaHook(0, scan, false, arriba, Environment.TickCount64));
+        return true;
+    }
+
+    /// <summary>
+    /// Llamar cada pocos milisegundos. Devuelve las teclas bloqueadas que Raw Input no confirmó:
+    /// quien llama debe reinyectarlas. Devuelve null si no hay ninguna.
+    /// </summary>
+    public List<TeclaHook>? Revisar()
+    {
+        if (!RecuperarTeclas) return null;
+        long ahora = Environment.TickCount64;
+        List<TeclaHook>? perdidas = null;
+        for (int i = 0; i < _esperandoRaw.Count; i++)
+        {
+            if (ahora - _esperandoRaw[i].Momento < EsperaRawMs) break; // están en orden de llegada
+            (perdidas ??= new()).Add(_esperandoRaw[i]);
+        }
+        if (perdidas is not null)
+        {
+            _esperandoRaw.RemoveRange(0, perdidas.Count);
+            foreach (var t in perdidas)
+            {
+                _recuperadas.Add(t with { Momento = ahora });
+                if (t.Arriba) _abajoDirectas.Remove(t.Scan); else _abajoDirectas.Add(t.Scan);
+            }
+            TeclasRecuperadas += perdidas.Count;
+            if (!PasoDirecto) VecesPasoDirecto++;
+            PasoDirecto = true;
+        }
+        _rawAdelantado.RemoveAll(t => ahora - t.Momento > CaducidadMs);
+        _pasadas.RemoveAll(t => ahora - t.Momento > CaducidadMs);
+        _recuperadas.RemoveAll(t => ahora - t.Momento > CaducidadMs);
+        return perdidas;
+    }
+
+    private static bool Quitar(List<TeclaHook> lista, uint scan, bool arriba)
+    {
+        for (int i = 0; i < lista.Count; i++)
+        {
+            if (lista[i].Scan == scan && lista[i].Arriba == arriba)
+            {
+                lista.RemoveAt(i);
+                return true;
+            }
+        }
+        return false;
     }
 
     public void Dispose() => Detener();

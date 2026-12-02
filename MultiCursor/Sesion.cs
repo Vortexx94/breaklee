@@ -344,7 +344,15 @@ internal sealed class Sesion
             _cursor.Mover((int)_x, (int)_y);
         }
 
-        if (_modo == ModoSesion.Switched) MouseU2Switched(m, movio);
+        // El menú Inicio, la barra de tareas y los menús no aceptan clics por mensajes:
+        // ahí el usuario 2 toma prestado el cursor real, como en Switched, solo para ese clic.
+        bool prestado = _modo == ModoSesion.Switched || _u2TieneCursor;
+        if (!prestado && _capturaU2 == IntPtr.Zero && (m.usButtonFlags & (0x0001 | 0x0004 | 0x0010 | 0x0400 | 0x0800)) != 0)
+        {
+            IntPtr h = Native.WindowFromPoint(PuntoU2());
+            prestado = h != IntPtr.Zero && (EsDeSistema(h) || EsDeSistema(Raiz(h)));
+        }
+        if (prestado) MouseU2Switched(m, movio);
         else MouseU2Multiplex(m, movio);
     }
 
@@ -551,6 +559,21 @@ internal sealed class Sesion
         var b = new char[128];
         int n = Native.GetClassNameW(h, b, b.Length);
         return n > 0 ? new string(b, 0, n) : "?";
+    }
+
+    private static bool EsDeSistema(IntPtr h) => Clase(h) is "Windows.UI.Core.CoreWindow" or "Shell_TrayWnd"
+        or "Shell_SecondaryTrayWnd" or "XamlExplorerHostIslandWindow" or "TopLevelWindowForOverflowXamlIsland"
+        or "NotifyIconOverflowWindow" or "#32768";
+
+    /// <summary>Tecla que el hook bloqueó y Raw Input no entregó: se devuelve al sistema tal cual.</summary>
+    public static void InyectarTecla(uint vk, uint scan, bool extendida, bool arriba)
+    {
+        var e = new Native.INPUT { type = Native.INPUT_KEYBOARD };
+        e.u.ki.dwExtraInfo = Marca;
+        e.u.ki.dwFlags = (arriba ? Native.KEYEVENTF_KEYUP : 0) | (extendida ? Native.KEYEVENTF_EXTENDEDKEY : 0);
+        if (scan != 0) { e.u.ki.wScan = (ushort)scan; e.u.ki.dwFlags |= Native.KEYEVENTF_SCANCODE; }
+        else e.u.ki.wVk = (ushort)vk;
+        Enviar(e);
     }
 
     private static IntPtr Raiz(IntPtr h) => h == IntPtr.Zero ? IntPtr.Zero : Native.GetAncestor(h, Native.GA_ROOT);

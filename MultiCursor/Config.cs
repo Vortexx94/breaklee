@@ -11,8 +11,9 @@ internal sealed class Config
     public string? TecladoU2 { get; set; }
     /// <summary>Pantalla del usuario 2 (Screen.DeviceName). Vacío: sin reparto de pantallas.</summary>
     public string? PantallaU2 { get; set; }
-    /// <summary>"Multiplex" o "Switched".</summary>
-    public string Modo { get; set; } = "Multiplex";
+    /// <summary>"Mixto", "Multiplex" o "Switched".</summary>
+    public string Modo { get; set; } = "Mixto";
+    public int Version { get; set; }
     public double Sensibilidad { get; set; } = 1.0;
     public int SegundosLimite { get; set; } = 60;
 
@@ -28,15 +29,40 @@ internal sealed class Config
 
     private static string Ruta => Path.Combine(Carpeta, "config.json");
 
+    private const int VersionActual = 4;
+
+    /// <summary>
+    /// Un mismo aparato USB aparece como varios dispositivos (un teclado Razer tiene tres).
+    /// Se agrupan por fabricante y modelo para que todos vayan al mismo usuario.
+    /// </summary>
+    public static string Grupo(string? nombre)
+    {
+        if (string.IsNullOrEmpty(nombre)) return "";
+        var m = System.Text.RegularExpressions.Regex.Match(nombre, "VID_[0-9A-F]{4}&PID_[0-9A-F]{4}",
+            System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        return m.Success ? m.Value.ToUpperInvariant() : nombre;
+    }
+
+    public bool EsDelUsuario2(string nombre)
+    {
+        string g = Grupo(nombre);
+        return g.Length > 0 && (g == Grupo(MouseU2) || g == Grupo(TecladoU2));
+    }
+
     public static Config Cargar()
     {
         try
         {
             if (File.Exists(Ruta))
-                return JsonSerializer.Deserialize<Config>(File.ReadAllText(Ruta)) ?? new Config();
+            {
+                var c = JsonSerializer.Deserialize<Config>(File.ReadAllText(Ruta)) ?? new Config();
+                if (c.Version < VersionActual) c.Modo = "Mixto"; // el modo por defecto cambió en la 0.4
+                c.Version = VersionActual;
+                return c;
+            }
         }
         catch (Exception e) when (e is IOException or JsonException or UnauthorizedAccessException) { }
-        return new Config();
+        return new Config { Version = VersionActual };
     }
 
     public void Guardar()

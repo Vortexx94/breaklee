@@ -1,4 +1,4 @@
-# MultiCursor (v0.3, Multiplex y reparto de pantallas)
+# MultiCursor (v0.4, modo Mixto y reparto de pantallas)
 
 Dos personas, dos mouse y dos teclados sobre el mismo Windows, una pantalla para cada una.
 
@@ -15,6 +15,9 @@ dotnet run -c Release
 2. **Pantalla del usuario 2.** Su flecha naranja queda confinada a esa pantalla y el cursor
    normal del usuario 1 a la otra.
 3. **Modo.**
+   - *Mixto (recomendado)*: mouse del usuario 2 por mensajes, como en Multiplex; su teclado
+     cambia el foco a su ventana antes de cada tecla y lo devuelve cuando teclea el usuario 1.
+     El usuario 2 debe hacer clic en su ventana antes de escribir.
    - *Multiplex (simultáneo)*: los clics y teclas del usuario 2 se envían como mensajes a la
      ventana bajo su flecha, sin tocar el cursor ni el foco del usuario 1. Los dos trabajan a la
      vez. Limitaciones: no funciona en juegos ni en programas que leen la entrada directamente;

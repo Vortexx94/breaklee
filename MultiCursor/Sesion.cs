@@ -2,7 +2,7 @@ using System.Runtime.InteropServices;
 
 namespace MultiCursor;
 
-internal enum ModoSesion { Multiplex, Switched }
+internal enum ModoSesion { Mixto, Multiplex, Switched }
 
 /// <summary>
 /// Sesión con los hooks bloqueando toda la entrada física.
@@ -11,6 +11,8 @@ internal enum ModoSesion { Multiplex, Switched }
 /// el cursor y el foco reales de Windows. Si hay reparto de pantallas, su cursor queda confinado.
 ///
 /// Usuario 2, según el modo:
+///  - Mixto: mouse como en Multiplex; teclado cambiando el foco a su ventana antes de cada tecla
+///    y devolviéndolo cuando teclea el usuario 1. El texto llega como entrada real.
 ///  - Multiplex: no toca ni el cursor ni el foco reales. Sus clics y teclas se envían como mensajes
 ///    (PostMessage) directamente a la ventana bajo su cursor virtual. Simultáneo de verdad, pero
 ///    solo funciona en programas que aceptan mensajes sin ser la ventana activa.
@@ -39,6 +41,7 @@ internal sealed class Sesion
     private readonly Rectangle[] _zonaU2;   // pantallas por las que puede moverse el usuario 2
     private readonly Rectangle? _zonaU1;    // confinamiento del cursor real (null = libre)
     private readonly double _sensibilidad;
+    private readonly Action<string> _anotar;
 
     private double _x, _y;          // posición del cursor virtual del usuario 2
     private int _botonesU1;         // botones cuyo "abajo" se entregó (máscara por índice)
@@ -64,10 +67,13 @@ internal sealed class Sesion
     private readonly char[] _bufer = new char[8];
 
     public long MouseReinyectados, TeclasReinyectadas, ClicsU2, TeclasU2, Descartados, SinDispositivo, FallosEnvio;
+    public long CambiosFoco, FallosFoco, TeclasU2SinVentana;
 
-    public Sesion(ModoSesion modo, CursorVirtual cursor, double sensibilidad, Rectangle? zonaU1, Rectangle? zonaU2)
+    public Sesion(ModoSesion modo, CursorVirtual cursor, double sensibilidad, Rectangle? zonaU1, Rectangle? zonaU2,
+        Action<string> anotar)
     {
         _modo = modo;
+        _anotar = anotar;
         _cursor = cursor;
         _sensibilidad = sensibilidad;
         _zonaU1 = zonaU1;
@@ -160,7 +166,28 @@ internal sealed class Sesion
             return;
         }
 
-        if (_modo == ModoSesion.Switched && (k.Flags & Native.RI_KEY_BREAK) == 0)
+        bool abajo = (k.Flags & Native.RI_KEY_BREAK) == 0;
+        if (_modo == ModoSesion.Mixto)
+        {
+            IntPtr activa = Native.GetForegroundWindow();
+            IntPtr raizU2 = Native.IsWindow(_focoU2) ? Raiz(_focoU2) : IntPtr.Zero;
+            if (esU2)
+            {
+                // Sin ventana propia todavía (no ha hecho clic): sus teclas no van a ningún sitio.
+                if (raizU2 == IntPtr.Zero) { if (abajo) TeclasU2SinVentana++; return; }
+                if (abajo && activa != raizU2)
+                {
+                    _ventanaU1 = activa;
+                    Activar(raizU2);
+                }
+            }
+            else if (abajo && raizU2 != IntPtr.Zero && activa == raizU2
+                     && _ventanaU1 != IntPtr.Zero && Native.IsWindow(_ventanaU1))
+            {
+                Activar(_ventanaU1); // el usuario 1 recupera su ventana
+            }
+        }
+        else if (_modo == ModoSesion.Switched && abajo)
         {
             // Cada usuario escribe en "su" ventana: la última donde hizo clic.
             IntPtr destino = esU2 ? _ventanaU2 : _ventanaU1;
@@ -192,19 +219,31 @@ internal sealed class Sesion
         Enviar(entrada);
     }
 
-    private static void Activar(IntPtr ventana)
+    private void Activar(IntPtr ventana)
     {
-        if (Native.SetForegroundWindow(ventana) && Native.GetForegroundWindow() == ventana) return;
+        CambiosFoco++;
+        Native.SetForegroundWindow(ventana);
+        if (Native.GetForegroundWindow() == ventana) return;
 
-        // Windows puede negarse; unirse a la cola de entrada de la ventana activa suele permitirlo.
+        // Windows puede negarse. Un "soltar Alt" inyectado nos cuenta como origen de la última
+        // entrada, que es la condición para poder cambiar la ventana activa.
+        var alt = new Native.INPUT { type = Native.INPUT_KEYBOARD };
+        alt.u.ki.wVk = 0x12;
+        alt.u.ki.dwFlags = Native.KEYEVENTF_KEYUP;
+        alt.u.ki.dwExtraInfo = Marca;
+        Enviar(alt);
+        Native.SetForegroundWindow(ventana);
+        if (Native.GetForegroundWindow() == ventana) return;
+
+        // Último recurso: unirse a la cola de entrada de la ventana activa.
         uint yo = Native.GetCurrentThreadId();
         uint otro = Native.GetWindowThreadProcessId(Native.GetForegroundWindow(), out _);
-        if (otro == 0 || otro == yo) return;
-        if (Native.AttachThreadInput(yo, otro, true))
+        if (otro != 0 && otro != yo && Native.AttachThreadInput(yo, otro, true))
         {
             Native.SetForegroundWindow(ventana);
             Native.AttachThreadInput(yo, otro, false);
         }
+        if (Native.GetForegroundWindow() != ventana) FallosFoco++;
     }
 
     /// <summary>
@@ -233,7 +272,7 @@ internal sealed class Sesion
 
         bool modificador = vk is 0x10 or 0x11 or 0x12 or 0x14 or 0x90 or 0x91 or 0x5B or 0x5C;
         if (modificador) return;
-        if (_focoU2 == IntPtr.Zero || !Native.IsWindow(_focoU2)) { if (abajo) Descartados++; return; }
+        if (_focoU2 == IntPtr.Zero || !Native.IsWindow(_focoU2)) { if (abajo) TeclasU2SinVentana++; return; }
 
         uint lp = 1u | ((uint)k.MakeCode << 16) | (e0 ? 1u << 24 : 0);
 
@@ -276,8 +315,8 @@ internal sealed class Sesion
             _cursor.Mover((int)_x, (int)_y);
         }
 
-        if (_modo == ModoSesion.Multiplex) MouseU2Multiplex(m, movio);
-        else MouseU2Switched(m, movio);
+        if (_modo == ModoSesion.Switched) MouseU2Switched(m, movio);
+        else MouseU2Multiplex(m, movio);
     }
 
     private void MouseU2Switched(in Native.RAWMOUSE m, bool movio)
@@ -369,6 +408,8 @@ internal sealed class Sesion
                         continue;
                     }
                     _capturaU2 = h;
+                    if (_focoU2 != h)
+                        _anotar($"Usuario 2 hizo clic en un control '{Clase(h)}' de una ventana '{Clase(Raiz(h))}'.");
                     _focoU2 = h;
                     // Traer su ventana al frente sin quitarle el foco al usuario 1.
                     Native.SetWindowPos(Raiz(h), Native.HWND_TOP, 0, 0, 0, 0,
@@ -474,6 +515,13 @@ internal sealed class Sesion
         foreach (var p in _zonaU2)
             if (p.Contains((int)x, (int)y)) return true;
         return false;
+    }
+
+    private static string Clase(IntPtr h)
+    {
+        var b = new char[128];
+        int n = Native.GetClassNameW(h, b, b.Length);
+        return n > 0 ? new string(b, 0, n) : "?";
     }
 
     private static IntPtr Raiz(IntPtr h) => h == IntPtr.Zero ? IntPtr.Zero : Native.GetAncestor(h, Native.GA_ROOT);

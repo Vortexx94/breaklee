@@ -65,6 +65,7 @@ internal sealed class Sesion
     private readonly byte[] _estadoTeclasU2 = new byte[256];
     private readonly HashSet<ushort> _teclasEnviadasU2 = new();
     private readonly char[] _bufer = new char[8];
+    private readonly bool[] _pulsadasU1 = new bool[256], _pulsadasU2 = new bool[256], _inyectadasU2 = new bool[256];
 
     public long MouseReinyectados, TeclasReinyectadas, ClicsU2, TeclasU2, Descartados, SinDispositivo, FallosEnvio;
     public long CambiosFoco, FallosFoco, TeclasU2SinVentana;
@@ -74,6 +75,7 @@ internal sealed class Sesion
     {
         _modo = modo;
         _anotar = anotar;
+        EnviosRechazados = 0;
         _cursor = cursor;
         _sensibilidad = sensibilidad;
         _zonaU1 = zonaU1;
@@ -167,38 +169,70 @@ internal sealed class Sesion
         }
 
         bool abajo = (k.Flags & Native.RI_KEY_BREAK) == 0;
-        if (_modo == ModoSesion.Mixto)
+        var pulsadas = esU2 ? _pulsadasU2 : _pulsadasU1;
+        bool repeticion = abajo && pulsadas[k.VKey & 0xFF];
+        bool estabaAbajo = pulsadas[k.VKey & 0xFF];
+        pulsadas[k.VKey & 0xFF] = abajo;
+        bool modificador = EsModificador(k.VKey);
+
+        // El foco solo se cambia al pulsar una tecla normal: nunca con modificadores sueltos,
+        // repeticiones automáticas ni al soltar.
+        string accion = "reinyectada";
+        if (abajo && !repeticion && !modificador)
         {
-            IntPtr activa = Native.GetForegroundWindow();
-            IntPtr raizU2 = Native.IsWindow(_focoU2) ? Raiz(_focoU2) : IntPtr.Zero;
-            if (esU2)
+            if (_modo == ModoSesion.Mixto)
             {
-                // Sin ventana propia todavía (no ha hecho clic): sus teclas no van a ningún sitio.
-                if (raizU2 == IntPtr.Zero) { if (abajo) TeclasU2SinVentana++; return; }
-                if (abajo && activa != raizU2)
+                IntPtr activa = Native.GetForegroundWindow();
+                IntPtr raizU2 = Native.IsWindow(_focoU2) ? Raiz(_focoU2) : IntPtr.Zero;
+                if (esU2 && raizU2 != IntPtr.Zero && activa != raizU2)
                 {
                     _ventanaU1 = activa;
                     Activar(raizU2);
                 }
+                else if (!esU2 && raizU2 != IntPtr.Zero && activa == raizU2
+                         && _ventanaU1 != IntPtr.Zero && Native.IsWindow(_ventanaU1))
+                {
+                    Activar(_ventanaU1); // el usuario 1 recupera su ventana
+                }
             }
-            else if (abajo && raizU2 != IntPtr.Zero && activa == raizU2
-                     && _ventanaU1 != IntPtr.Zero && Native.IsWindow(_ventanaU1))
+            else if (_modo == ModoSesion.Switched)
             {
-                Activar(_ventanaU1); // el usuario 1 recupera su ventana
+                // Cada usuario escribe en "su" ventana: la última donde hizo clic.
+                IntPtr destino = esU2 ? _ventanaU2 : _ventanaU1;
+                if (destino != IntPtr.Zero && Native.IsWindow(destino) && Native.GetForegroundWindow() != destino)
+                    Activar(destino);
             }
         }
-        else if (_modo == ModoSesion.Switched && abajo)
+
+        // En Mixto, el usuario 2 sin ventana propia (no ha hecho clic) no escribe en ningún sitio.
+        // Lo que ya se pulsó siempre se suelta, para no dejar teclas atascadas.
+        bool sinVentana = _modo == ModoSesion.Mixto && esU2 && !Native.IsWindow(_focoU2);
+        if (sinVentana && (abajo || !estabaAbajo || !_inyectadasU2[k.VKey & 0xFF]))
         {
-            // Cada usuario escribe en "su" ventana: la última donde hizo clic.
-            IntPtr destino = esU2 ? _ventanaU2 : _ventanaU1;
-            if (destino != IntPtr.Zero && Native.IsWindow(destino) && Native.GetForegroundWindow() != destino)
-                Activar(destino);
+            if (abajo && !repeticion) TeclasU2SinVentana++;
+            accion = "descartada (usuario 2 sin ventana)";
         }
-        Reinyectar(k);
-        if (esU2) TeclasU2++; else TeclasReinyectadas++;
+        else
+        {
+            uint enviados = Reinyectar(k);
+            if (esU2) _inyectadasU2[k.VKey & 0xFF] = abajo;
+            if (enviados == 0) accion = $"SendInput RECHAZADA (error {Marshal.GetLastWin32Error()})";
+            if (abajo) { if (esU2) TeclasU2++; else TeclasReinyectadas++; }
+        }
+
+        if (modificador && !repeticion)
+            _anotar($"{(esU2 ? "U2" : "U1")} {NombreModificador(k.VKey)} {(abajo ? "abajo" : "arriba")}: {accion}. " +
+                    $"Ventana activa: '{Clase(Native.GetForegroundWindow())}'.");
     }
 
-    private static void Reinyectar(in Native.RAWKEYBOARD k)
+    private static bool EsModificador(ushort vk) => vk is 0x10 or 0x11 or 0x12 or 0x5B or 0x5C;
+
+    private static string NombreModificador(ushort vk) => vk switch
+    {
+        0x10 => "Shift", 0x11 => "Ctrl", 0x12 => "Alt", _ => "Windows",
+    };
+
+    private static uint Reinyectar(in Native.RAWKEYBOARD k)
     {
         bool arriba = (k.Flags & Native.RI_KEY_BREAK) != 0;
         bool e0 = (k.Flags & Native.RI_KEY_E0) != 0;
@@ -216,7 +250,7 @@ internal sealed class Sesion
         {
             entrada.u.ki.wVk = k.VKey;
         }
-        Enviar(entrada);
+        return Enviar(entrada);
     }
 
     private void Activar(IntPtr ventana)
@@ -235,14 +269,6 @@ internal sealed class Sesion
         Native.SetForegroundWindow(ventana);
         if (Native.GetForegroundWindow() == ventana) return;
 
-        // Último recurso: unirse a la cola de entrada de la ventana activa.
-        uint yo = Native.GetCurrentThreadId();
-        uint otro = Native.GetWindowThreadProcessId(Native.GetForegroundWindow(), out _);
-        if (otro != 0 && otro != yo && Native.AttachThreadInput(yo, otro, true))
-        {
-            Native.SetForegroundWindow(ventana);
-            Native.AttachThreadInput(yo, otro, false);
-        }
         if (Native.GetForegroundWindow() != ventana) FallosFoco++;
     }
 
@@ -271,6 +297,9 @@ internal sealed class Sesion
         if (abajo && (vk is 0x14 or 0x90 or 0x91)) _estadoTeclasU2[vk] ^= 1;
 
         bool modificador = vk is 0x10 or 0x11 or 0x12 or 0x14 or 0x90 or 0x91 or 0x5B or 0x5C;
+        if (EsModificador(vk) && abajo != _pulsadasU2[vk & 0xFF])
+            _anotar($"U2 {NombreModificador(vk)} {(abajo ? "abajo" : "arriba")}: solo estado interno (Multiplex).");
+        _pulsadasU2[vk & 0xFF] = abajo;
         if (modificador) return;
         if (_focoU2 == IntPtr.Zero || !Native.IsWindow(_focoU2)) { if (abajo) TeclasU2SinVentana++; return; }
 
@@ -590,6 +619,12 @@ internal sealed class Sesion
         return e;
     }
 
-    private static void Enviar(params Native.INPUT[] entradas) =>
-        Native.SendInput((uint)entradas.Length, entradas, Marshal.SizeOf<Native.INPUT>());
+    public static long EnviosRechazados;
+
+    private static uint Enviar(params Native.INPUT[] entradas)
+    {
+        uint n = Native.SendInput((uint)entradas.Length, entradas, Marshal.SizeOf<Native.INPUT>());
+        if (n != entradas.Length) EnviosRechazados++;
+        return n;
+    }
 }

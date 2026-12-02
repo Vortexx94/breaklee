@@ -451,6 +451,17 @@ internal sealed class VentanaDiagnostico : Form
         _modo = Modo.Sesion;
         _botonSesion.Text = "Detener";
         ActivarControles(false);
+        try
+        {
+            var otros = System.Diagnostics.Process.GetProcesses()
+                .Select(p => p.ProcessName)
+                .Where(n => n.Contains("mousemux", StringComparison.OrdinalIgnoreCase)
+                         || n.Contains("razer", StringComparison.OrdinalIgnoreCase)
+                         || n.Contains("autohotkey", StringComparison.OrdinalIgnoreCase))
+                .Distinct().ToArray();
+            if (otros.Length > 0) Anotar("Programas en marcha que también manipulan la entrada: " + string.Join(", ", otros));
+        }
+        catch (Exception) { }
         Anotar($"=== Sesión iniciada ({modo}, {seg} s, velocidad U2 {_config.Sensibilidad:0.0}, " +
                $"pantalla U2: {pantalla2?.DeviceName ?? "sin reparto"}) ===");
     }
@@ -532,6 +543,7 @@ internal sealed class VentanaDiagnostico : Form
                    $"Cambios de foco: {s.CambiosFoco}, fallidos: {s.FallosFoco}.");
             foreach (var d in _dispositivos.Values.Where(d => d.Tipo == "teclado" && d.EventosEnBloqueo > 0))
                 Anotar($"    {d.Etiqueta} es del {(d.EsU2 ? "usuario 2" : "usuario 1")}: {d.Nombre}");
+            Anotar($"Envíos de entrada rechazados por Windows: {Sesion.EnviosRechazados}.");
             Anotar($"Eventos sin dispositivo ignorados: {s.SinDispositivo}. Pasaron el hook como inyectados: " +
                    $"{_bloqueo.MouseInyectados} de mouse, {_bloqueo.TeclasInyectadas} de teclado.");
         }

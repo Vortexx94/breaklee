@@ -62,7 +62,7 @@ internal sealed class BloqueoEntrada : IDisposable
     }
 
     /// <summary>Instala los hooks. Debe llamarse desde un hilo con bucle de mensajes.</summary>
-    public void Iniciar(int segundosLimite, bool recuperarTeclas)
+    public void Iniciar(int segundosLimite, bool recuperarTeclas, bool bloquearTeclado = true)
     {
         if (Activo) return;
         MouseBloqueados = TeclasBloqueadas = MouseInyectados = TeclasInyectadas = 0;
@@ -85,10 +85,14 @@ internal sealed class BloqueoEntrada : IDisposable
         IntPtr modulo = Native.GetModuleHandleW(null);
         _hookMouse = Native.SetWindowsHookExW(Native.WH_MOUSE_LL, _procMouse, modulo, 0);
         int errorMouse = Marshal.GetLastWin32Error();
-        _hookTeclado = Native.SetWindowsHookExW(Native.WH_KEYBOARD_LL, _procTeclado, modulo, 0);
-        int errorTeclado = Marshal.GetLastWin32Error();
+        int errorTeclado = 0;
+        if (bloquearTeclado)
+        {
+            _hookTeclado = Native.SetWindowsHookExW(Native.WH_KEYBOARD_LL, _procTeclado, modulo, 0);
+            errorTeclado = Marshal.GetLastWin32Error();
+        }
 
-        if (_hookMouse == IntPtr.Zero || _hookTeclado == IntPtr.Zero)
+        if (_hookMouse == IntPtr.Zero || (bloquearTeclado && _hookTeclado == IntPtr.Zero))
         {
             Detener();
             throw new InvalidOperationException(

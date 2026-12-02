@@ -47,6 +47,8 @@ internal sealed class VentanaDiagnostico : Form
     private readonly System.Windows.Forms.Timer _fin = new();
     private readonly System.Windows.Forms.Timer _rapido = new() { Interval = 15 };
     private bool _pasoDirectoAnotado;
+    private bool _tecladoSeparado = true;
+    private readonly CheckBox _separarTeclados = new() { Text = "Separar teclados", AutoSize = true, Margin = new Padding(8, 5, 0, 0) };
 
     private Modo _modo = Modo.Reposo;
     private Sesion? _sesion;
@@ -119,6 +121,8 @@ internal sealed class VentanaDiagnostico : Form
         arriba.Controls.Add(_segundos);
         arriba.Controls.Add(Texto("Velocidad usuario 2:"));
         arriba.Controls.Add(_sensibilidad);
+        _separarTeclados.Checked = _config.SepararTeclados;
+        arriba.Controls.Add(_separarTeclados);
         arriba.Controls.Add(_estado);
 
         _lista.Dock = DockStyle.Fill;
@@ -289,6 +293,7 @@ internal sealed class VentanaDiagnostico : Form
         if (_modo == Modo.Sesion && _sesion is not null)
         {
             // false: esa tecla ya llegó al sistema por paso directo o recuperación.
+            if (!_tecladoSeparado) return; // teclados sin tocar: Windows ya entregó la tecla
             if (fisico && !_bloqueo.RawTecla(tecla.MakeCode, !abajo)) { AnotarPasoDirecto(); return; }
             if (fisico) _sesion.Tecla(tecla, d.EsU2);
             else _sesion.SinDispositivo++;
@@ -450,7 +455,10 @@ internal sealed class VentanaDiagnostico : Form
         _config.PantallaU2 = _pantallaU2.SelectedIndex >= 1 ? pantalla2?.DeviceName : "";
         _config.Guardar();
 
-        if (!Bloquear(seg, recuperarTeclas: true)) return;
+        _tecladoSeparado = _separarTeclados.Checked;
+        _config.SepararTeclados = _tecladoSeparado;
+        _config.Guardar();
+        if (!Bloquear(seg, recuperarTeclas: true, bloquearTeclado: _tecladoSeparado)) return;
         _rapido.Start();
         _cursor.Show();
         _sesion = new Sesion(modo, _cursor, _config.Sensibilidad, pantalla1?.Bounds, pantalla2?.Bounds, Anotar);
@@ -468,13 +476,14 @@ internal sealed class VentanaDiagnostico : Form
             if (otros.Length > 0) Anotar("Programas en marcha que también manipulan la entrada: " + string.Join(", ", otros));
         }
         catch (Exception) { }
-        Anotar($"=== Sesión iniciada ({modo}, {seg} s, velocidad U2 {_config.Sensibilidad:0.0}, " +
+        Anotar($"=== Sesión iniciada ({modo}, teclados {(_tecladoSeparado ? "separados" : "compartidos")}, {seg} s, velocidad U2 {_config.Sensibilidad:0.0}, " +
                $"pantalla U2: {pantalla2?.DeviceName ?? "sin reparto"}) ===");
     }
 
     private void ActivarControles(bool si)
     {
         _botonEmparejar.Enabled = _botonEmparejarTeclado.Enabled = _botonBloqueo.Enabled = si;
+        _separarTeclados.Enabled = si;
         _modoSesion.Enabled = _pantallaU2.Enabled = _segundos.Enabled = _sensibilidad.Enabled = si;
     }
 
@@ -522,14 +531,14 @@ internal sealed class VentanaDiagnostico : Form
             : "Teclado separado por usuario otra vez.");
     }
 
-    private bool Bloquear(int seg, bool recuperarTeclas)
+    private bool Bloquear(int seg, bool recuperarTeclas, bool bloquearTeclado = true)
     {
         _emparejando = Emparejar.Nada;
         _rawMouseEnBloqueo = _rawTeclasEnBloqueo = 0;
         foreach (var d in _dispositivos.Values) d.EventosEnBloqueo = 0;
         try
         {
-            _bloqueo.Iniciar(seg, recuperarTeclas);
+            _bloqueo.Iniciar(seg, recuperarTeclas, bloquearTeclado);
             _pasoDirectoAnotado = false;
         }
         catch (Exception ex)

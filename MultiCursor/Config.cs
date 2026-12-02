@@ -14,6 +14,8 @@ internal sealed class Config
     /// <summary>"Mixto", "Multiplex" o "Switched".</summary>
     public string Modo { get; set; } = "Mixto";
     public int Version { get; set; }
+    /// <summary>false: los teclados no se tocan; todos escriben en la ventana activa.</summary>
+    public bool SepararTeclados { get; set; } = true;
     public double Sensibilidad { get; set; } = 1.0;
     public int SegundosLimite { get; set; } = 60;
 

@@ -47,6 +47,7 @@ internal sealed class VentanaDiagnostico : Form
     private readonly System.Windows.Forms.Timer _fin = new();
     private readonly System.Windows.Forms.Timer _rapido = new() { Interval = 15 };
     private bool _pasoDirectoAnotado;
+    private readonly HashSet<uint> _extraSinDispositivo = new(); // diagnóstico del "mouse sin dispositivo"
     private bool _tecladoSeparado = true;
     private readonly CheckBox _separarTeclados = new() { Text = "Separar teclados", AutoSize = true, Margin = new Padding(8, 5, 0, 0) };
 
@@ -260,7 +261,11 @@ internal sealed class VentanaDiagnostico : Form
         {
             // Sin identificador no se sabe si es físico o inyectado por otro programa: se ignora
             // (si era inyectado, ya pasó el hook por su cuenta).
-            if (!fisico) _sesion.SinDispositivo++;
+            if (!fisico)
+            {
+                _sesion.SinDispositivo++;
+                if (_extraSinDispositivo.Count < 8) _extraSinDispositivo.Add(mouse.ulExtraInformation);
+            }
             else if (d.EsU2) _sesion.MouseU2(mouse);
             else _sesion.MouseU1(mouse);
         }
@@ -294,6 +299,7 @@ internal sealed class VentanaDiagnostico : Form
         {
             // false: esa tecla ya llegó al sistema por paso directo o recuperación.
             if (!_tecladoSeparado) return; // teclados sin tocar: Windows ya entregó la tecla
+            if (BloqueoEntrada.EsMultimedia(tecla.VKey)) return; // el hook las deja pasar siempre
             if (fisico && !_bloqueo.RawTecla(tecla.MakeCode, !abajo)) { AnotarPasoDirecto(); return; }
             if (fisico) _sesion.Tecla(tecla, d.EsU2);
             else _sesion.SinDispositivo++;
@@ -515,8 +521,14 @@ internal sealed class VentanaDiagnostico : Form
     {
         var perdidas = _bloqueo.Revisar();
         if (perdidas is not null)
+        {
             foreach (var t in perdidas)
                 Sesion.InyectarTecla(t.Vk, t.Scan, t.Extendida, t.Arriba);
+            // Solo la clase de tecla (modificador o no), nunca cuál.
+            Anotar($"Raw Input no confirmó {perdidas.Count} tecla(s) a tiempo; reinyectadas: " +
+                   string.Join(", ", perdidas.Select(BloqueoEntrada.Clase)) +
+                   $". Ventana activa: '{ClaseVentanaActiva()}'.");
+        }
         AnotarPasoDirecto();
     }
 
@@ -524,11 +536,16 @@ internal sealed class VentanaDiagnostico : Form
     {
         if (_bloqueo.PasoDirecto == _pasoDirectoAnotado) return;
         _pasoDirectoAnotado = _bloqueo.PasoDirecto;
+        Anotar(_pasoDirectoAnotado
+            ? $"Teclado en paso directo: Windows no entrega las teclas con la ventana '{ClaseVentanaActiva()}' activa."
+            : "Teclado separado por usuario otra vez.");
+    }
+
+    private static string ClaseVentanaActiva()
+    {
         var clase = new char[128];
         int n = Native.GetClassNameW(Native.GetForegroundWindow(), clase, clase.Length);
-        Anotar(_pasoDirectoAnotado
-            ? $"Teclado en paso directo: Windows no entrega las teclas con la ventana '{new string(clase, 0, Math.Max(n, 0))}' activa."
-            : "Teclado separado por usuario otra vez.");
+        return new string(clase, 0, Math.Max(n, 0));
     }
 
     private bool Bloquear(int seg, bool recuperarTeclas, bool bloquearTeclado = true)
@@ -539,6 +556,7 @@ internal sealed class VentanaDiagnostico : Form
         try
         {
             _bloqueo.Iniciar(seg, recuperarTeclas, bloquearTeclado);
+            _extraSinDispositivo.Clear();
             _pasoDirectoAnotado = false;
         }
         catch (Exception ex)
@@ -586,6 +604,14 @@ internal sealed class VentanaDiagnostico : Form
                 Anotar($"    {d.Etiqueta} es del {(d.EsU2 ? "usuario 2" : "usuario 1")}: {d.Nombre}");
             Anotar($"Teclado: {_bloqueo.TeclasRecuperadas} teclas recuperadas, {_bloqueo.TeclasEnPasoDirecto} en paso directo, " +
                    $"{_bloqueo.VecesPasoDirecto} entradas en paso directo.");
+            int conf = _bloqueo.HookAntesQueRaw;
+            Anotar($"Orden hook/Raw Input: hook primero {conf} (espera media {(conf > 0 ? _bloqueo.EsperaRawSumaMs / conf : 0)} ms, " +
+                   $"máxima {_bloqueo.EsperaRawMaxMs} ms, {_bloqueo.EsperasLargas} de más de 30 ms), Raw Input primero {_bloqueo.RawAntesQueHook}, " +
+                   $"Raw Input sin hook {_bloqueo.RawSinHook}.");
+            Anotar($"Teclas fabricadas por Windows descartadas (AltGr, etc.): {_bloqueo.TeclasSinteticas}. Multimedia sin tocar: {_bloqueo.TeclasMultimedia}.");
+            if (_extraSinDispositivo.Count > 0)
+                Anotar("Mouse sin dispositivo, marcas dwExtraInfo vistas: " +
+                       string.Join(", ", _extraSinDispositivo.Select(x => $"0x{x:X}")) + ".");
             Anotar($"Envíos de entrada rechazados por Windows: {Sesion.EnviosRechazados}.");
             Anotar($"Eventos sin dispositivo ignorados: {s.SinDispositivo}. Pasaron el hook como inyectados: " +
                    $"{_bloqueo.MouseInyectados} de mouse, {_bloqueo.TeclasInyectadas} de teclado.");

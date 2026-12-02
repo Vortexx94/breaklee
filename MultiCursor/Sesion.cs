@@ -2,56 +2,100 @@ using System.Runtime.InteropServices;
 
 namespace MultiCursor;
 
+internal enum ModoSesion { Multiplex, Switched }
+
 /// <summary>
-/// Sesión en modo Switched. Con los hooks bloqueando toda la entrada física:
-///  - Usuario 1 (todo dispositivo no emparejado): su entrada se reinyecta tal cual con SendInput.
-///  - Usuario 2: su mouse mueve un cursor virtual; al hacer clic toma prestado el cursor real,
-///    hace el clic en su posición y lo devuelve a donde estaba el usuario 1.
-///  - Teclados: todos se reinyectan a la ventana con foco (el clic del usuario 2 le da el foco).
-/// Solo un usuario puede tener botones pulsados a la vez; los clics del otro se descartan.
+/// Sesión con los hooks bloqueando toda la entrada física.
+///
+/// Usuario 1 (todo dispositivo no emparejado): su entrada se reinyecta con SendInput, así que usa
+/// el cursor y el foco reales de Windows. Si hay reparto de pantallas, su cursor queda confinado.
+///
+/// Usuario 2, según el modo:
+///  - Multiplex: no toca ni el cursor ni el foco reales. Sus clics y teclas se envían como mensajes
+///    (PostMessage) directamente a la ventana bajo su cursor virtual. Simultáneo de verdad, pero
+///    solo funciona en programas que aceptan mensajes sin ser la ventana activa.
+///  - Switched: toma prestado el cursor real para cada clic y cambia el foco para cada tecla.
+///    Funciona en más programas, pero los dos usuarios se interrumpen.
 /// </summary>
 internal sealed class Sesion
 {
     /// <summary>Marca en dwExtraInfo para reconocer nuestros propios eventos en Raw Input.</summary>
     public const uint Marca = 0x4D434D58;
 
-    // (flag Raw Input abajo, flag arriba, MOUSEEVENTF abajo, MOUSEEVENTF arriba, mouseData)
-    private static readonly (ushort Abajo, ushort Arriba, uint EvAbajo, uint EvArriba, uint Dato)[] Botones =
+    // (flag Raw Input abajo, flag arriba, MOUSEEVENTF abajo, MOUSEEVENTF arriba, mouseData,
+    //  mensaje WM_xBUTTONDOWN para Multiplex (0 = no soportado), máscara MK_)
+    private static readonly (ushort Abajo, ushort Arriba, uint EvAbajo, uint EvArriba, uint Dato, uint Msg, int Mk)[] Botones =
     {
-        (0x0001, 0x0002, 0x0002, 0x0004, 0), // izquierdo
-        (0x0004, 0x0008, 0x0008, 0x0010, 0), // derecho
-        (0x0010, 0x0020, 0x0020, 0x0040, 0), // medio
-        (0x0040, 0x0080, 0x0080, 0x0100, 1), // X1
-        (0x0100, 0x0200, 0x0080, 0x0100, 2), // X2
+        (0x0001, 0x0002, 0x0002, 0x0004, 0, Native.WM_LBUTTONDOWN, 0x01), // izquierdo
+        (0x0004, 0x0008, 0x0008, 0x0010, 0, Native.WM_RBUTTONDOWN, 0x02), // derecho
+        (0x0010, 0x0020, 0x0020, 0x0040, 0, Native.WM_MBUTTONDOWN, 0x10), // medio
+        (0x0040, 0x0080, 0x0080, 0x0100, 1, 0, 0),                        // X1
+        (0x0100, 0x0200, 0x0080, 0x0100, 2, 0, 0),                        // X2
     };
 
+    private readonly ModoSesion _modo;
     private readonly CursorVirtual _cursor;
     private readonly Rectangle _virtual = SystemInformation.VirtualScreen;
-    private readonly Rectangle[] _pantallas = Screen.AllScreens.Select(s => s.Bounds).ToArray();
+    private readonly Rectangle[] _zonaU2;   // pantallas por las que puede moverse el usuario 2
+    private readonly Rectangle? _zonaU1;    // confinamiento del cursor real (null = libre)
     private readonly double _sensibilidad;
 
     private double _x, _y;          // posición del cursor virtual del usuario 2
-    private int _botonesU1;         // botones cuyo "abajo" se inyectó (máscara por índice)
+    private int _botonesU1;         // botones cuyo "abajo" se entregó (máscara por índice)
     private int _botonesU2;
+
+    // Switched
     private bool _u2TieneCursor;    // el usuario 2 tiene prestado el cursor real
     private Native.POINT _posU1;    // dónde estaba (y sigue virtualmente) el usuario 1
+    private IntPtr _ventanaU1, _ventanaU2; // ventana de nivel superior de cada usuario
 
-    public long MouseReinyectados, TeclasReinyectadas, ClicsU2, Descartados, SinDispositivo;
+    // Multiplex
+    private IntPtr _capturaU2;      // ventana que recibe el mouse mientras hay un botón pulsado
+    private IntPtr _focoU2;         // control que recibe el teclado del usuario 2
+    private int _mkU2;              // botones pulsados, como máscara MK_
+    private (IntPtr Ventana, int Zona) _noClientePendiente;
+    private long _ultimoHover;
+    private long _tUltimoClic;
+    private IntPtr _hUltimoClic;
+    private int _bUltimoClic = -1;
+    private Native.POINT _pUltimoClic;
+    private readonly byte[] _estadoTeclasU2 = new byte[256];
+    private readonly HashSet<ushort> _teclasEnviadasU2 = new();
+    private readonly char[] _bufer = new char[8];
 
-    public Sesion(CursorVirtual cursor, double sensibilidad)
+    public long MouseReinyectados, TeclasReinyectadas, ClicsU2, TeclasU2, Descartados, SinDispositivo, FallosEnvio;
+
+    public Sesion(ModoSesion modo, CursorVirtual cursor, double sensibilidad, Rectangle? zonaU1, Rectangle? zonaU2)
     {
+        _modo = modo;
         _cursor = cursor;
         _sensibilidad = sensibilidad;
+        _zonaU1 = zonaU1;
+        _zonaU2 = zonaU2 is { } z ? new[] { z } : Screen.AllScreens.Select(s => s.Bounds).ToArray();
 
-        // El usuario 2 empieza en el centro de una pantalla distinta a la del cursor real, si la hay.
+        // Las teclas de bloqueo del usuario 2 empiezan como estén ahora en el sistema.
+        foreach (int vk in new[] { 0x14, 0x90 }) // Bloq Mayús, Bloq Num
+            if ((Native.GetKeyState(vk) & 1) != 0) _estadoTeclasU2[vk] = 1;
+
         Native.GetCursorPos(out var real);
-        var inicio = _pantallas.FirstOrDefault(p => !p.Contains(real.X, real.Y), _pantallas[0]);
+        var inicio = _zonaU2.FirstOrDefault(p => !p.Contains(real.X, real.Y), _zonaU2[0]);
         _x = inicio.Left + inicio.Width / 2;
         _y = inicio.Top + inicio.Height / 2;
         _cursor.Mover((int)_x, (int)_y);
+        Mantener();
     }
 
-    // ------------------------------------------------------------ Usuario 1
+    /// <summary>Llamar periódicamente: Windows quita el confinamiento del cursor al cambiar de ventana.</summary>
+    public void Mantener()
+    {
+        if (_zonaU1 is { } z && !_u2TieneCursor)
+        {
+            var r = new Native.RECT { Left = z.Left, Top = z.Top, Right = z.Right, Bottom = z.Bottom };
+            Native.ClipCursor(ref r);
+        }
+    }
+
+    // ============================================================ Usuario 1
 
     public void MouseU1(in Native.RAWMOUSE m)
     {
@@ -70,8 +114,9 @@ internal sealed class Sesion
             if (_u2TieneCursor)
             {
                 // El cursor real está prestado: el usuario 1 se mueve "a ciegas" hasta que vuelva.
-                _posU1.X = Math.Clamp(_posU1.X + m.lLastX, _virtual.Left, _virtual.Right - 1);
-                _posU1.Y = Math.Clamp(_posU1.Y + m.lLastY, _virtual.Top, _virtual.Bottom - 1);
+                var limite = _zonaU1 ?? _virtual;
+                _posU1.X = Math.Clamp(_posU1.X + m.lLastX, limite.Left, limite.Right - 1);
+                _posU1.Y = Math.Clamp(_posU1.Y + m.lLastY, limite.Top, limite.Bottom - 1);
             }
             else
             {
@@ -84,8 +129,13 @@ internal sealed class Sesion
             var b = Botones[i];
             if ((m.usButtonFlags & b.Abajo) != 0)
             {
-                if (_u2TieneCursor) Descartados++;
-                else { Enviar(Mouse(0, 0, b.EvAbajo, b.Dato)); _botonesU1 |= 1 << i; }
+                if (_u2TieneCursor) { Descartados++; }
+                else
+                {
+                    if (_modo == ModoSesion.Switched && Native.GetCursorPos(out var p)) _ventanaU1 = Raiz(Native.WindowFromPoint(p));
+                    Enviar(Mouse(0, 0, b.EvAbajo, b.Dato));
+                    _botonesU1 |= 1 << i;
+                }
             }
             if ((m.usButtonFlags & b.Arriba) != 0 && (_botonesU1 & (1 << i)) != 0)
             {
@@ -94,14 +144,35 @@ internal sealed class Sesion
             }
         }
 
-        if (!_u2TieneCursor) EnviarRueda(m);
+        if (!_u2TieneCursor && TieneRueda(m)) Enviar(Rueda(m));
         MouseReinyectados++;
     }
 
-    public void Tecla(in Native.RAWKEYBOARD k)
+    // ============================================================ Teclado
+
+    public void Tecla(in Native.RAWKEYBOARD k, bool esU2)
     {
         if (k.VKey == 0xFF) return; // teclas "falsas" que acompañan a Pausa, ImprPant, etc.
 
+        if (esU2 && _modo == ModoSesion.Multiplex)
+        {
+            TeclaMultiplex(k);
+            return;
+        }
+
+        if (_modo == ModoSesion.Switched && (k.Flags & Native.RI_KEY_BREAK) == 0)
+        {
+            // Cada usuario escribe en "su" ventana: la última donde hizo clic.
+            IntPtr destino = esU2 ? _ventanaU2 : _ventanaU1;
+            if (destino != IntPtr.Zero && Native.IsWindow(destino) && Native.GetForegroundWindow() != destino)
+                Activar(destino);
+        }
+        Reinyectar(k);
+        if (esU2) TeclasU2++; else TeclasReinyectadas++;
+    }
+
+    private static void Reinyectar(in Native.RAWKEYBOARD k)
+    {
         bool arriba = (k.Flags & Native.RI_KEY_BREAK) != 0;
         bool e0 = (k.Flags & Native.RI_KEY_E0) != 0;
         bool e1 = (k.Flags & Native.RI_KEY_E1) != 0;
@@ -119,20 +190,99 @@ internal sealed class Sesion
             entrada.u.ki.wVk = k.VKey;
         }
         Enviar(entrada);
-        TeclasReinyectadas++;
     }
 
-    // ------------------------------------------------------------ Usuario 2
+    private static void Activar(IntPtr ventana)
+    {
+        if (Native.SetForegroundWindow(ventana) && Native.GetForegroundWindow() == ventana) return;
+
+        // Windows puede negarse; unirse a la cola de entrada de la ventana activa suele permitirlo.
+        uint yo = Native.GetCurrentThreadId();
+        uint otro = Native.GetWindowThreadProcessId(Native.GetForegroundWindow(), out _);
+        if (otro == 0 || otro == yo) return;
+        if (Native.AttachThreadInput(yo, otro, true))
+        {
+            Native.SetForegroundWindow(ventana);
+            Native.AttachThreadInput(yo, otro, false);
+        }
+    }
+
+    /// <summary>
+    /// Teclado del usuario 2 en Multiplex. Las teclas que producen texto se envían como WM_CHAR
+    /// (calculado con el estado de modificadores propio del usuario 2); el resto como WM_KEYDOWN/UP.
+    /// No se envían las dos cosas: el programa destino ya traduce WM_KEYDOWN a WM_CHAR por su cuenta.
+    /// </summary>
+    private void TeclaMultiplex(in Native.RAWKEYBOARD k)
+    {
+        ushort vk = k.VKey;
+        bool abajo = (k.Flags & Native.RI_KEY_BREAK) == 0;
+        bool e0 = (k.Flags & Native.RI_KEY_E0) != 0;
+
+        // Estado propio de teclas: genérica, variante izquierda/derecha y bloqueos.
+        byte pulsada = (byte)(abajo ? 0x80 : 0);
+        _estadoTeclasU2[vk] = (byte)((_estadoTeclasU2[vk] & 1) | pulsada);
+        int especifica = vk switch
+        {
+            0x10 => k.MakeCode == 0x36 ? 0xA1 : 0xA0,
+            0x11 => e0 ? 0xA3 : 0xA2,
+            0x12 => e0 ? 0xA5 : 0xA4,
+            _ => 0,
+        };
+        if (especifica != 0) _estadoTeclasU2[especifica] = pulsada;
+        if (abajo && (vk is 0x14 or 0x90 or 0x91)) _estadoTeclasU2[vk] ^= 1;
+
+        bool modificador = vk is 0x10 or 0x11 or 0x12 or 0x14 or 0x90 or 0x91 or 0x5B or 0x5C;
+        if (modificador) return;
+        if (_focoU2 == IntPtr.Zero || !Native.IsWindow(_focoU2)) { if (abajo) Descartados++; return; }
+
+        uint lp = 1u | ((uint)k.MakeCode << 16) | (e0 ? 1u << 24 : 0);
+
+        if (!abajo)
+        {
+            if (_teclasEnviadasU2.Remove(vk))
+                Post(_focoU2, Native.WM_KEYUP, vk, unchecked((int)(lp | 0xC0000000)));
+            return;
+        }
+
+        TeclasU2++;
+        uint hilo = Native.GetWindowThreadProcessId(_focoU2, out _);
+        int n = Native.ToUnicodeEx(vk, k.MakeCode, _estadoTeclasU2, _bufer, _bufer.Length, 0, Native.GetKeyboardLayout(hilo));
+        if (n < 0) return; // tecla muerta (acento): se combinará con la siguiente
+
+        bool ctrl = (_estadoTeclasU2[0x11] & 0x80) != 0, alt = (_estadoTeclasU2[0x12] & 0x80) != 0;
+        bool esTexto = n > 0 && (_bufer[0] >= ' ' || (ctrl && !alt));
+        if (esTexto)
+        {
+            for (int i = 0; i < n; i++)
+                Post(_focoU2, Native.WM_CHAR, _bufer[i], unchecked((int)lp));
+        }
+        else
+        {
+            // Flechas, Supr, Intro, Retroceso, Tab, F1..F12, etc.
+            Post(_focoU2, Native.WM_KEYDOWN, vk, unchecked((int)lp));
+            _teclasEnviadasU2.Add(vk);
+        }
+    }
+
+    // ============================================================ Usuario 2: mouse
 
     public void MouseU2(in Native.RAWMOUSE m)
     {
         bool absoluto = (m.usFlags & Native.MOUSE_MOVE_ABSOLUTE) != 0;
-        if (!absoluto && (m.lLastX != 0 || m.lLastY != 0))
+        bool movio = !absoluto && (m.lLastX != 0 || m.lLastY != 0);
+        if (movio)
         {
             MoverVirtual(m.lLastX * _sensibilidad, m.lLastY * _sensibilidad);
             _cursor.Mover((int)_x, (int)_y);
-            if (_u2TieneCursor) Enviar(MoverA((int)_x, (int)_y)); // arrastre
         }
+
+        if (_modo == ModoSesion.Multiplex) MouseU2Multiplex(m, movio);
+        else MouseU2Switched(m, movio);
+    }
+
+    private void MouseU2Switched(in Native.RAWMOUSE m, bool movio)
+    {
+        if (movio && _u2TieneCursor) Enviar(MoverA((int)_x, (int)_y)); // arrastre
 
         for (int i = 0; i < Botones.Length; i++)
         {
@@ -144,7 +294,9 @@ internal sealed class Sesion
                 {
                     Native.GetCursorPos(out _posU1);
                     _u2TieneCursor = true;
+                    Native.ClipCursor(IntPtr.Zero); // dejar salir el cursor de la pantalla del usuario 1
                 }
+                _ventanaU2 = Raiz(Native.WindowFromPoint(PuntoU2()));
                 Enviar(MoverA((int)_x, (int)_y), Mouse(0, 0, b.EvAbajo, b.Dato));
                 _botonesU2 |= 1 << i;
                 ClicsU2++;
@@ -165,56 +317,203 @@ internal sealed class Sesion
             }
         }
 
-        if ((m.usButtonFlags & (Native.RI_MOUSE_WHEEL | Native.RI_MOUSE_HWHEEL)) != 0 && _botonesU1 == 0)
+        if (TieneRueda(m) && _botonesU1 == 0)
         {
             if (_u2TieneCursor)
             {
-                EnviarRueda(m);
+                Enviar(Rueda(m));
             }
             else
             {
                 Native.GetCursorPos(out var real);
+                Native.ClipCursor(IntPtr.Zero);
                 Enviar(MoverA((int)_x, (int)_y), Rueda(m), MoverA(real.X, real.Y));
             }
         }
     }
 
-    /// <summary>Al terminar: soltar lo que el usuario 2 tenga pulsado y devolver el cursor.</summary>
-    public void Terminar()
+    private void MouseU2Multiplex(in Native.RAWMOUSE m, bool movio)
     {
-        for (int i = 0; i < Botones.Length; i++)
-            if ((_botonesU2 & (1 << i)) != 0)
-                Enviar(Mouse(0, 0, Botones[i].EvArriba, Botones[i].Dato));
-        _botonesU2 = 0;
-        if (_u2TieneCursor)
+        var pt = PuntoU2();
+
+        if (movio)
         {
-            Enviar(MoverA(_posU1.X, _posU1.Y));
-            _u2TieneCursor = false;
+            if (_capturaU2 != IntPtr.Zero)
+            {
+                Post(_capturaU2, Native.WM_MOUSEMOVE, _mkU2, Cliente(_capturaU2, pt));
+            }
+            else if (Environment.TickCount64 - _ultimoHover >= 15)
+            {
+                _ultimoHover = Environment.TickCount64;
+                IntPtr h = Blanco(pt, out int zona);
+                if (h != IntPtr.Zero && zona == Native.HTCLIENT)
+                    Post(h, Native.WM_MOUSEMOVE, 0, Cliente(h, pt));
+            }
+        }
+
+        for (int i = 0; i < Botones.Length; i++)
+        {
+            var b = Botones[i];
+            if (b.Msg == 0) continue; // botones laterales: sin soporte en Multiplex
+
+            if ((m.usButtonFlags & b.Abajo) != 0)
+            {
+                if (_capturaU2 == IntPtr.Zero)
+                {
+                    IntPtr h = Blanco(pt, out int zona);
+                    if (h == IntPtr.Zero) continue;
+                    if (zona != Native.HTCLIENT)
+                    {
+                        // Barra de título y bordes: solo se atienden cerrar, minimizar y maximizar.
+                        if (i == 0) _noClientePendiente = (h, zona);
+                        continue;
+                    }
+                    _capturaU2 = h;
+                    _focoU2 = h;
+                    // Traer su ventana al frente sin quitarle el foco al usuario 1.
+                    Native.SetWindowPos(Raiz(h), Native.HWND_TOP, 0, 0, 0, 0,
+                        Native.SWP_NOMOVE | Native.SWP_NOSIZE | Native.SWP_NOACTIVATE);
+                }
+
+                long ahora = Environment.TickCount64;
+                bool doble = i == _bUltimoClic && _capturaU2 == _hUltimoClic
+                    && ahora - _tUltimoClic <= Native.GetDoubleClickTime()
+                    && Math.Abs(pt.X - _pUltimoClic.X) <= 4 && Math.Abs(pt.Y - _pUltimoClic.Y) <= 4;
+                _bUltimoClic = doble ? -1 : i;
+                _hUltimoClic = _capturaU2;
+                _tUltimoClic = ahora;
+                _pUltimoClic = pt;
+
+                _mkU2 |= b.Mk;
+                IntPtr lp = Cliente(_capturaU2, pt);
+                Post(_capturaU2, Native.WM_MOUSEMOVE, _mkU2 & ~b.Mk, lp);
+                Post(_capturaU2, doble ? b.Msg + 2 : b.Msg, _mkU2, lp); // +2 = WM_xBUTTONDBLCLK
+                _botonesU2 |= 1 << i;
+                ClicsU2++;
+            }
+
+            if ((m.usButtonFlags & b.Arriba) != 0)
+            {
+                if (i == 0 && _noClientePendiente.Ventana != IntPtr.Zero)
+                {
+                    var (ventana, zonaAbajo) = _noClientePendiente;
+                    _noClientePendiente = default;
+                    if (Blanco(pt, out int zonaArriba) == ventana && zonaArriba == zonaAbajo)
+                        BotonDeVentana(Raiz(ventana), zonaAbajo);
+                    continue;
+                }
+                if ((_botonesU2 & (1 << i)) == 0) continue;
+                _botonesU2 &= ~(1 << i);
+                _mkU2 &= ~b.Mk;
+                Post(_capturaU2, b.Msg + 1, _mkU2, Cliente(_capturaU2, pt)); // +1 = WM_xBUTTONUP
+                if (_botonesU2 == 0) _capturaU2 = IntPtr.Zero;
+            }
+        }
+
+        if (TieneRueda(m))
+        {
+            IntPtr h = _capturaU2 != IntPtr.Zero ? _capturaU2 : Blanco(pt, out _);
+            if (h != IntPtr.Zero)
+            {
+                bool horizontal = (m.usButtonFlags & Native.RI_MOUSE_HWHEEL) != 0;
+                int wp = ((short)m.usButtonData << 16) | (_mkU2 & 0xFFFF);
+                Post(h, horizontal ? Native.WM_MOUSEHWHEEL : Native.WM_MOUSEWHEEL, wp, Empaquetar(pt.X, pt.Y));
+            }
         }
     }
 
-    // ------------------------------------------------------------ Utilidades
+    private void BotonDeVentana(IntPtr raiz, int zona)
+    {
+        int orden = zona switch
+        {
+            Native.HTCLOSE => Native.SC_CLOSE,
+            Native.HTMINBUTTON => Native.SC_MINIMIZE,
+            Native.HTMAXBUTTON => Native.IsZoomed(raiz) ? Native.SC_RESTORE : Native.SC_MAXIMIZE,
+            _ => 0,
+        };
+        if (orden != 0) Post(raiz, Native.WM_SYSCOMMAND, orden, IntPtr.Zero);
+    }
+
+    /// <summary>Al terminar: soltar lo que el usuario 2 tenga pulsado y liberar el cursor real.</summary>
+    public void Terminar()
+    {
+        if (_modo == ModoSesion.Switched)
+        {
+            for (int i = 0; i < Botones.Length; i++)
+                if ((_botonesU2 & (1 << i)) != 0)
+                    Enviar(Mouse(0, 0, Botones[i].EvArriba, Botones[i].Dato));
+            if (_u2TieneCursor) Enviar(MoverA(_posU1.X, _posU1.Y));
+        }
+        else if (_capturaU2 != IntPtr.Zero)
+        {
+            var pt = PuntoU2();
+            for (int i = 0; i < Botones.Length; i++)
+                if ((_botonesU2 & (1 << i)) != 0 && Botones[i].Msg != 0)
+                    Post(_capturaU2, Botones[i].Msg + 1, 0, Cliente(_capturaU2, pt));
+            _capturaU2 = IntPtr.Zero;
+        }
+        _botonesU2 = 0;
+        _u2TieneCursor = false;
+        Native.ClipCursor(IntPtr.Zero);
+    }
+
+    // ============================================================ Utilidades
+
+    private Native.POINT PuntoU2() => new() { X = (int)_x, Y = (int)_y };
 
     private void MoverVirtual(double dx, double dy)
     {
-        // Probar el movimiento completo; si cae fuera de todas las pantallas, deslizar por un eje.
-        if (EnPantalla(_x + dx, _y + dy)) { _x += dx; _y += dy; }
-        else if (EnPantalla(_x + dx, _y)) _x += dx;
-        else if (EnPantalla(_x, _y + dy)) _y += dy;
+        // Probar el movimiento completo; si cae fuera de la zona, deslizar por un eje.
+        if (EnZonaU2(_x + dx, _y + dy)) { _x += dx; _y += dy; }
+        else if (EnZonaU2(_x + dx, _y)) _x += dx;
+        else if (EnZonaU2(_x, _y + dy)) _y += dy;
     }
 
-    private bool EnPantalla(double x, double y)
+    private bool EnZonaU2(double x, double y)
     {
-        foreach (var p in _pantallas)
+        foreach (var p in _zonaU2)
             if (p.Contains((int)x, (int)y)) return true;
         return false;
     }
 
-    private void EnviarRueda(in Native.RAWMOUSE m)
+    private static IntPtr Raiz(IntPtr h) => h == IntPtr.Zero ? IntPtr.Zero : Native.GetAncestor(h, Native.GA_ROOT);
+
+    /// <summary>Ventana bajo el punto (la flecha no cuenta: es transparente a los clics) y su zona.</summary>
+    private static IntPtr Blanco(Native.POINT pt, out int zona)
     {
-        if ((m.usButtonFlags & (Native.RI_MOUSE_WHEEL | Native.RI_MOUSE_HWHEEL)) != 0)
-            Enviar(Rueda(m));
+        zona = Native.HTCLIENT;
+        IntPtr h = Native.WindowFromPoint(pt);
+        for (int intento = 0; intento < 4 && h != IntPtr.Zero; intento++)
+        {
+            // Tiempo de espera corto: este hilo también atiende los hooks.
+            if (Native.SendMessageTimeoutW(h, Native.WM_NCHITTEST, IntPtr.Zero, Empaquetar(pt.X, pt.Y),
+                    Native.SMTO_ABORTIFHUNG, 40, out IntPtr r) == IntPtr.Zero)
+                return h; // no responde: tratar como zona cliente
+            zona = (int)(long)r;
+            if (zona != Native.HTTRANSPARENT) return h;
+            h = Native.GetAncestor(h, Native.GA_PARENT); // control "transparente": probar con su padre
+        }
+        zona = Native.HTCLIENT;
+        return h;
     }
+
+    private static IntPtr Cliente(IntPtr h, Native.POINT pt)
+    {
+        Native.ScreenToClient(h, ref pt);
+        return Empaquetar(pt.X, pt.Y);
+    }
+
+    private static IntPtr Empaquetar(int x, int y) => (IntPtr)(((y & 0xFFFF) << 16) | (x & 0xFFFF));
+
+    private void Post(IntPtr h, uint msg, int wParam, IntPtr lParam)
+    {
+        if (!Native.PostMessageW(h, msg, (IntPtr)wParam, lParam)) FallosEnvio++;
+    }
+
+    private void Post(IntPtr h, uint msg, int wParam, int lParam) => Post(h, msg, wParam, (IntPtr)lParam);
+
+    private static bool TieneRueda(in Native.RAWMOUSE m) =>
+        (m.usButtonFlags & (Native.RI_MOUSE_WHEEL | Native.RI_MOUSE_HWHEEL)) != 0;
 
     private static Native.INPUT Rueda(in Native.RAWMOUSE m)
     {

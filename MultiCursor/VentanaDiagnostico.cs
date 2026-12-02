@@ -22,6 +22,7 @@ internal sealed class VentanaDiagnostico : Form
     }
 
     private enum Modo { Reposo, PruebaBloqueo, Sesion }
+    private enum Emparejar { Nada, Mouse, Teclado }
 
     private const ushort BotonesAbajo = 0x0001 | 0x0004 | 0x0010 | 0x0040 | 0x0100;
 
@@ -35,6 +36,9 @@ internal sealed class VentanaDiagnostico : Form
     private readonly TextBox _registro = new();
     private readonly Button _botonSesion = new();
     private readonly Button _botonEmparejar = new();
+    private readonly Button _botonEmparejarTeclado = new();
+    private readonly ComboBox _modoSesion = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 190 };
+    private readonly ComboBox _pantallaU2 = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 260 };
     private readonly Button _botonBloqueo = new();
     private readonly NumericUpDown _segundos = new();
     private readonly NumericUpDown _sensibilidad = new();
@@ -44,7 +48,7 @@ internal sealed class VentanaDiagnostico : Form
 
     private Modo _modo = Modo.Reposo;
     private Sesion? _sesion;
-    private bool _emparejando;
+    private Emparejar _emparejando;
     private int _numMouse, _numTeclado;
     private bool _ctrl, _alt, _shift;
     private long _rawMouseEnBloqueo, _rawTeclasEnBloqueo;
@@ -60,7 +64,25 @@ internal sealed class VentanaDiagnostico : Form
 
         _botonEmparejar.Text = "Emparejar mouse del usuario 2";
         _botonEmparejar.AutoSize = true;
-        _botonEmparejar.Click += (_, _) => EmpezarEmparejamiento();
+        _botonEmparejar.Click += (_, _) => EmpezarEmparejamiento(Emparejar.Mouse);
+
+        _botonEmparejarTeclado.Text = "Emparejar teclado del usuario 2";
+        _botonEmparejarTeclado.AutoSize = true;
+        _botonEmparejarTeclado.Click += (_, _) => EmpezarEmparejamiento(Emparejar.Teclado);
+
+        _modoSesion.Items.Add("Multiplex (simultáneo)");
+        _modoSesion.Items.Add("Switched (por turnos)");
+        _modoSesion.SelectedIndex = _config.Modo == "Switched" ? 1 : 0;
+
+        _pantallaU2.Items.Add("(sin reparto de pantallas)");
+        int elegida = -1;
+        foreach (var p in Screen.AllScreens)
+        {
+            _pantallaU2.Items.Add($"{p.DeviceName.TrimStart('\\', '.')}  {p.Bounds.Width}x{p.Bounds.Height}{(p.Primary ? "  (principal)" : "")}");
+            if (p.DeviceName == _config.PantallaU2) elegida = _pantallaU2.Items.Count - 1;
+            else if (elegida < 0 && _config.PantallaU2 is null && !p.Primary) elegida = _pantallaU2.Items.Count - 1;
+        }
+        _pantallaU2.SelectedIndex = Math.Max(elegida, 0);
 
         _botonSesion.Text = "Iniciar sesión";
         _botonSesion.AutoSize = true;
@@ -83,6 +105,11 @@ internal sealed class VentanaDiagnostico : Form
 
         Label Texto(string t) => new() { Text = t, AutoSize = true, Margin = new Padding(8, 7, 0, 0) };
         arriba.Controls.Add(_botonEmparejar);
+        arriba.Controls.Add(_botonEmparejarTeclado);
+        arriba.Controls.Add(Texto("Pantalla del usuario 2:"));
+        arriba.Controls.Add(_pantallaU2);
+        arriba.Controls.Add(Texto("Modo:"));
+        arriba.Controls.Add(_modoSesion);
         arriba.Controls.Add(_botonSesion);
         arriba.Controls.Add(_botonBloqueo);
         arriba.Controls.Add(Texto("Límite (s):"));
@@ -135,9 +162,10 @@ internal sealed class VentanaDiagnostico : Form
         base.OnShown(e);
         Anotar($"--- Inicio. Registro en: {_rutaRegistro}");
         ListarDispositivosConectados();
-        Anotar(_config.MouseU2 is null
-            ? "Usuario 2 sin mouse emparejado."
-            : $"Mouse del usuario 2 (guardado): {_config.MouseU2}");
+        Anotar($"Mouse del usuario 2: {_config.MouseU2 ?? "(sin emparejar)"}");
+        Anotar($"Teclado del usuario 2: {_config.TecladoU2 ?? "(sin emparejar)"}");
+        foreach (var p in Screen.AllScreens)
+            Anotar($"Pantalla {p.DeviceName}: {p.Bounds}{(p.Primary ? " principal" : "")}");
         _refresco.Start();
     }
 
@@ -214,7 +242,7 @@ internal sealed class VentanaDiagnostico : Form
             d.Ultimo = $"mover ({mouse.lLastX}, {mouse.lLastY}){(absoluto ? " abs" : "")}";
         }
 
-        if (_emparejando && fisico && (mouse.usButtonFlags & BotonesAbajo) != 0)
+        if (_emparejando == Emparejar.Mouse && fisico && (mouse.usButtonFlags & BotonesAbajo) != 0)
         {
             TerminarEmparejamiento(d);
             return;
@@ -238,6 +266,12 @@ internal sealed class VentanaDiagnostico : Form
         // La tecla concreta solo se muestra en pantalla; no se escribe en el archivo.
         d.Ultimo = $"{(Keys)tecla.VKey} {(abajo ? "abajo" : "arriba")}";
 
+        if (_emparejando == Emparejar.Teclado && fisico && abajo && tecla.VKey != 0xFF)
+        {
+            TerminarEmparejamiento(d);
+            return;
+        }
+
         switch ((Keys)tecla.VKey)
         {
             case Keys.ControlKey: _ctrl = abajo; break;
@@ -250,7 +284,7 @@ internal sealed class VentanaDiagnostico : Form
 
         if (_modo == Modo.Sesion && _sesion is not null)
         {
-            if (fisico) _sesion.Tecla(tecla);
+            if (fisico) _sesion.Tecla(tecla, d.EsU2);
             else _sesion.SinDispositivo++;
         }
     }
@@ -276,7 +310,7 @@ internal sealed class VentanaDiagnostico : Form
             Etiqueta = esMouse ? $"Mouse {++_numMouse}" : $"Teclado {++_numTeclado}",
             Tipo = esMouse ? "mouse" : "teclado",
             Nombre = nombre,
-            EsU2 = esMouse && hDevice != IntPtr.Zero && nombre == _config.MouseU2,
+            EsU2 = hDevice != IntPtr.Zero && nombre == (esMouse ? _config.MouseU2 : _config.TecladoU2),
         };
         _dispositivos[hDevice] = d;
         if (_modo == Modo.Reposo) Anotar($"Nuevo dispositivo activo -> {d.Etiqueta}: {nombre}");
@@ -340,21 +374,24 @@ internal sealed class VentanaDiagnostico : Form
 
     // ---------------------------------------------------------------- Emparejamiento
 
-    private void EmpezarEmparejamiento()
+    private void EmpezarEmparejamiento(Emparejar que)
     {
         if (_modo != Modo.Reposo) return;
-        _emparejando = true;
-        _estado.Text = "Haz clic con el mouse del USUARIO 2 (cualquier botón, en cualquier sitio).";
+        _emparejando = que;
+        _estado.Text = que == Emparejar.Mouse
+            ? "Haz clic con el mouse del USUARIO 2 (cualquier botón, en cualquier sitio)."
+            : "Pulsa una tecla en el teclado del USUARIO 2.";
     }
 
     private void TerminarEmparejamiento(Dispositivo elegido)
     {
-        _emparejando = false;
-        _config.MouseU2 = elegido.Nombre;
+        _emparejando = Emparejar.Nada;
+        if (elegido.Tipo == "mouse") _config.MouseU2 = elegido.Nombre;
+        else _config.TecladoU2 = elegido.Nombre;
         _config.Guardar();
         foreach (var d in _dispositivos.Values)
-            d.EsU2 = d.Tipo == "mouse" && d.Nombre == elegido.Nombre;
-        _estado.Text = $"{elegido.Etiqueta} es ahora el mouse del usuario 2.";
+            d.EsU2 = d.Nombre == (d.Tipo == "mouse" ? _config.MouseU2 : _config.TecladoU2);
+        _estado.Text = $"{elegido.Etiqueta} es ahora del usuario 2.";
         Anotar($"Emparejado: {elegido.Etiqueta} -> usuario 2 ({elegido.Nombre})");
     }
 
@@ -372,27 +409,49 @@ internal sealed class VentanaDiagnostico : Form
         }
 
         int seg = (int)_segundos.Value;
+        var modo = _modoSesion.SelectedIndex == 1 ? ModoSesion.Switched : ModoSesion.Multiplex;
+
+        // Reparto de pantallas: una para el usuario 2, otra (la principal si se puede) para el 1.
+        var pantallas = Screen.AllScreens;
+        Screen? pantalla2 = _pantallaU2.SelectedIndex >= 1 ? pantallas.ElementAtOrDefault(_pantallaU2.SelectedIndex - 1) : null;
+        Screen? pantalla1 = pantalla2 is null ? null
+            : pantallas.Where(p => p != pantalla2).OrderByDescending(p => p.Primary).FirstOrDefault();
+        if (pantalla1 is null) pantalla2 = null; // con una sola pantalla no hay reparto
+
+        string explicacion = modo == ModoSesion.Multiplex
+            ? "• Usuario 2 (Multiplex): flecha naranja propia; sus clics y teclas van directo a la ventana\n" +
+              "  bajo su flecha, sin tocar el cursor ni el foco del usuario 1. No funciona en todos los programas.\n"
+            : "• Usuario 2 (Switched): toma prestado el cursor para cada clic y el foco para cada tecla.\n";
         var respuesta = MessageBox.Show(this,
-            $"Sesión de {seg} segundos en modo Switched.\n\n" +
-            "• Usuario 1: mouse y teclados funcionan como siempre.\n" +
-            "• Usuario 2: su mouse mueve la flecha naranja; al hacer clic toma prestado el cursor un instante.\n" +
-            "• Lo que se teclee va a la ventana con foco (el clic del usuario 2 le da el foco).\n\n" +
-            "Para cortar: Ctrl+Alt+Shift+Q o el botón Detener.\n" +
+            $"Sesión de {seg} segundos.\n\n" +
+            "• Usuario 1: cursor y foco normales de Windows.\n" + explicacion +
+            (pantalla2 is null ? "• Sin reparto de pantallas.\n" : $"• Usuario 2 en {pantalla2.DeviceName}; usuario 1 en {pantalla1!.DeviceName}.\n") +
+            (_config.TecladoU2 is null ? "• AVISO: el usuario 2 no tiene teclado emparejado.\n" : "") +
+            "\nPara cortar: Ctrl+Alt+Shift+Q o el botón Detener.\n" +
             $"Si algo falla, la aplicación se cierra sola a los {seg + 3} segundos.",
             "Iniciar sesión", MessageBoxButtons.OKCancel, MessageBoxIcon.Information);
         if (respuesta != DialogResult.OK) return;
 
         _config.SegundosLimite = seg;
         _config.Sensibilidad = (double)_sensibilidad.Value;
+        _config.Modo = modo.ToString();
+        _config.PantallaU2 = _pantallaU2.SelectedIndex >= 1 ? pantalla2?.DeviceName : "";
         _config.Guardar();
 
         if (!Bloquear(seg)) return;
         _cursor.Show();
-        _sesion = new Sesion(_cursor, _config.Sensibilidad);
+        _sesion = new Sesion(modo, _cursor, _config.Sensibilidad, pantalla1?.Bounds, pantalla2?.Bounds);
         _modo = Modo.Sesion;
         _botonSesion.Text = "Detener";
-        _botonEmparejar.Enabled = _botonBloqueo.Enabled = false;
-        Anotar($"=== Sesión iniciada ({seg} s, velocidad U2 {_config.Sensibilidad:0.0}) ===");
+        ActivarControles(false);
+        Anotar($"=== Sesión iniciada ({modo}, {seg} s, velocidad U2 {_config.Sensibilidad:0.0}, " +
+               $"pantalla U2: {pantalla2?.DeviceName ?? "sin reparto"}) ===");
+    }
+
+    private void ActivarControles(bool si)
+    {
+        _botonEmparejar.Enabled = _botonEmparejarTeclado.Enabled = _botonBloqueo.Enabled = si;
+        _modoSesion.Enabled = _pantallaU2.Enabled = _segundos.Enabled = _sensibilidad.Enabled = si;
     }
 
     private void IniciarPruebaBloqueo()
@@ -410,13 +469,14 @@ internal sealed class VentanaDiagnostico : Form
 
         if (!Bloquear(seg)) return;
         _modo = Modo.PruebaBloqueo;
-        _botonSesion.Enabled = _botonEmparejar.Enabled = _botonBloqueo.Enabled = false;
+        _botonSesion.Enabled = false;
+        ActivarControles(false);
         Anotar($"=== Bloqueo iniciado ({seg} s) ===");
     }
 
     private bool Bloquear(int seg)
     {
-        _emparejando = false;
+        _emparejando = Emparejar.Nada;
         _rawMouseEnBloqueo = _rawTeclasEnBloqueo = 0;
         foreach (var d in _dispositivos.Values) d.EventosEnBloqueo = 0;
         try
@@ -445,7 +505,8 @@ internal sealed class VentanaDiagnostico : Form
         _bloqueo.Detener();
         _cursor.Hide();
         _botonSesion.Text = "Iniciar sesión";
-        _botonSesion.Enabled = _botonEmparejar.Enabled = _botonBloqueo.Enabled = true;
+        _botonSesion.Enabled = true;
+        ActivarControles(true);
         _estado.Text = "Terminado. Mira el resultado abajo. Emergencia: Ctrl+Alt+Shift+Q.";
 
         Anotar($"=== {(modo == Modo.Sesion ? "Sesión terminada" : "Bloqueo terminado")} ({motivo}) ===");
@@ -459,7 +520,7 @@ internal sealed class VentanaDiagnostico : Form
         if (modo == Modo.Sesion && _sesion is { } s)
         {
             Anotar($"Usuario 1: {s.MouseReinyectados} eventos de mouse reinyectados. Teclas reinyectadas: {s.TeclasReinyectadas}.");
-            Anotar($"Usuario 2: {s.ClicsU2} pulsaciones de botón. Clics descartados por coincidir: {s.Descartados}.");
+            Anotar($"Usuario 2: {s.ClicsU2} pulsaciones de botón, {s.TeclasU2} teclas. Descartados: {s.Descartados}. Mensajes rechazados: {s.FallosEnvio}.");
             Anotar($"Eventos sin dispositivo ignorados: {s.SinDispositivo}. Pasaron el hook como inyectados: " +
                    $"{_bloqueo.MouseInyectados} de mouse, {_bloqueo.TeclasInyectadas} de teclado.");
         }
@@ -490,6 +551,7 @@ internal sealed class VentanaDiagnostico : Form
 
     private void RefrescarLista()
     {
+        _sesion?.Mantener();
         if (_modo != Modo.Reposo)
         {
             double quedan = Math.Max(0, (_finPrevisto - DateTime.Now).TotalSeconds);

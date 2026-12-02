@@ -7,6 +7,12 @@ internal sealed class Config
 {
     /// <summary>Nombre estable (Raw Input) del mouse del usuario 2.</summary>
     public string? MouseU2 { get; set; }
+    /// <summary>Nombre estable (Raw Input) del teclado del usuario 2.</summary>
+    public string? TecladoU2 { get; set; }
+    /// <summary>Pantalla del usuario 2 (Screen.DeviceName). Vacío: sin reparto de pantallas.</summary>
+    public string? PantallaU2 { get; set; }
+    /// <summary>"Multiplex" o "Switched".</summary>
+    public string Modo { get; set; } = "Multiplex";
     public double Sensibilidad { get; set; } = 1.0;
     public int SegundosLimite { get; set; } = 60;
 

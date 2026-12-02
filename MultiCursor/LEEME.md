@@ -1,4 +1,4 @@
-# MultiCursor (v0.7, modo Mixto y reparto de pantallas)
+# MultiCursor (v0.8, modo Mixto y reparto de pantallas)
 
 Dos personas, dos mouse y dos teclados sobre el mismo Windows, una pantalla para cada una.
 
@@ -32,6 +32,8 @@ dotnet run -c Release
 ## Seguridad
 
 - `Ctrl+Alt+Shift+Q` corta la sesión o el bloqueo (o cierra la app en reposo).
+  Durante una sesión también la detecta el hook de teclado, así que funciona con el menú
+  Inicio abierto (si "Separar teclados" está marcado).
 - "Límite (s)": la sesión termina sola al cumplirse, y un hilo vigilante cierra el proceso
   3 segundos después pase lo que pase.
 - `Ctrl+Alt+Supr` siempre funciona.
@@ -40,6 +42,13 @@ dotnet run -c Release
 
 En `%AppData%\MultiCursor`: `config.json` y `multicursor-registro.txt`.
 El registro no guarda qué teclas se pulsan.
+
+## Diagnóstico del teclado (v0.8)
+
+Al terminar una sesión con "Separar teclados", el registro añade tres líneas "Diagnóstico de...":
+quién llega antes (hook o Raw Input) y con cuánta espera, si el `WM_INPUT` ya está en la cola
+cuando se ejecuta el hook, y cuántas veces la recuperación de 60 ms se precipitó (falsos
+positivos). Solo son contadores y tiempos.
 
 ## Pendiente
 

@@ -294,6 +294,9 @@ internal sealed class Sesion
             _ => 0,
         };
         if (especifica != 0) _estadoTeclasU2[especifica] = pulsada;
+        // AltGr = Ctrl + Alt: sin el Ctrl, ToUnicodeEx no da los símbolos de AltGr (@, #, [, {...).
+        if (vk == 0x12 && e0 && BloqueoEntrada.DistribucionConAltGr)
+            _estadoTeclasU2[0x11] = _estadoTeclasU2[0xA2] = pulsada;
         if (abajo && (vk is 0x14 or 0x90 or 0x91)) _estadoTeclasU2[vk] ^= 1;
 
         bool modificador = vk is 0x10 or 0x11 or 0x12 or 0x14 or 0x90 or 0x91 or 0x5B or 0x5C;

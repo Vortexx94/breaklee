@@ -148,6 +148,11 @@ internal sealed class VentanaDiagnostico : Form
         _refresco.Tick += (_, _) => RefrescarLista();
         _fin.Tick += (_, _) => Terminar("tiempo cumplido");
         _rapido.Tick += (_, _) => RecuperarTeclasPerdidas();
+        // Se invoca dentro del hook: aplazar para no quitar el hook desde su propia llamada.
+        _bloqueo.EmergenciaDetectada = () =>
+        {
+            if (IsHandleCreated) BeginInvoke(new Action(() => SalidaDeEmergencia(desdeHook: true)));
+        };
     }
 
     protected override void OnHandleCreated(EventArgs e)
@@ -586,6 +591,14 @@ internal sealed class VentanaDiagnostico : Form
                 Anotar($"    {d.Etiqueta} es del {(d.EsU2 ? "usuario 2" : "usuario 1")}: {d.Nombre}");
             Anotar($"Teclado: {_bloqueo.TeclasRecuperadas} teclas recuperadas, {_bloqueo.TeclasEnPasoDirecto} en paso directo, " +
                    $"{_bloqueo.VecesPasoDirecto} entradas en paso directo.");
+            var b = _bloqueo;
+            Anotar($"Diagnóstico de orden: Raw Input antes que el hook {b.RawAntesQueHook} veces; hook antes {b.HookAntesQueRaw} veces " +
+                   $"(espera media {(b.HookAntesQueRaw > 0 ? b.EsperaRawTotalMs / b.HookAntesQueRaw : 0)} ms, máxima {b.EsperaRawMaxMs} ms).");
+            Anotar($"Diagnóstico de cola al entrar al hook: WM_INPUT de teclado ya en cola {b.SondeoTecladoEnCola}, " +
+                   $"solo de otro tipo {b.SondeoOtroEnCola}, cola vacía {b.SondeoColaVacia}.");
+            Anotar($"Diagnóstico de recuperación: {b.FalsosPositivos} falsos positivos (Raw Input llegó tarde; retraso máximo " +
+                   $"{b.RetrasoFalsoPositivoMaxMs} ms). Ctrl fantasma de AltGr descartados: {b.CtrlDeAltGr}. " +
+                   $"Raw Input de teclado sin evento de hook: {b.RawSinHook}.");
             Anotar($"Envíos de entrada rechazados por Windows: {Sesion.EnviosRechazados}.");
             Anotar($"Eventos sin dispositivo ignorados: {s.SinDispositivo}. Pasaron el hook como inyectados: " +
                    $"{_bloqueo.MouseInyectados} de mouse, {_bloqueo.TeclasInyectadas} de teclado.");
@@ -600,8 +613,16 @@ internal sealed class VentanaDiagnostico : Form
         return $"RESULTADO {que}: BIEN. Raw Input sigue llegando con el hook bloqueando.";
     }
 
-    private void SalidaDeEmergencia()
+    private long _ultimaEmergencia = -10000;
+
+    private void SalidaDeEmergencia(bool desdeHook = false)
     {
+        // El hook y Raw Input pueden detectar la misma pulsación: atender solo la primera,
+        // o la segunda cerraría la aplicación entera. El hook nunca cierra la aplicación.
+        long ahora = Environment.TickCount64;
+        if (ahora - _ultimaEmergencia < 1500) return;
+        if (desdeHook && _modo == Modo.Reposo) return;
+        _ultimaEmergencia = ahora;
         if (_modo != Modo.Reposo)
         {
             Terminar("salida de emergencia");
